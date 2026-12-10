@@ -1,160 +1,150 @@
-"""Shortest Path Blitz: fastest exact solver (Python 3.13, stdlib only)!
+"""Shortest Path Blitz solver (exact, stdlib only).
 
-Reads one case from /input/<id>.in ("N M Q", then M directed edges
-"u v w" with 0 <= w <= 10^12, then Q queries "s t") and writes one
-exact minimum total weight per query to /output/<id>.out, or -1 when
-the target is unreachable.
+Input format: "N M Q", then M directed edges "u v w" (weights are
+non-negative, up to 10^12), then Q queries "s t".  For every query we
+print the exact cheapest total weight from s to t, or -1 if t cannot
+be reached from s.
 
-Speed comes from doing the least work the brief allows:
+Approach, kept deliberately lean for speed:
 
-* Integers are parsed in one C-level sweep (map(int, data.split()))
-  and the edge/query columns are taken as strided slices, so the
-  Python-level loops only touch each edge and query once.
-* Queries are grouped by source and duplicate pairs collapse into a
-  target set, so each different source is searched once no matter how
-  many queries repeat it (50,000 queries over 25 pairs cost 6 runs).
-* Each search is Dijkstra over adjacency tuples that stops the moment
-  every target asked from that source has been settled -- it never
-  floods the rest of the graph.  Self-loops are dropped while building
-  the adjacency (weights are non-negative, so they can never help).
-* With few sources each search gets a fresh distance list (cheaper
-  than tracking touched nodes); with many sources one list is reused
-  and only the nodes a search actually touched are reset afterwards,
-  so hundreds of small sources never pay for a fresh N-entry list each.
-* When every weight is 0, 1 or 2, a circular-bucket Dial search
-  (bucket index = distance mod (max weight + 1), valid because every
-  pending distance lies within one max-weight window of the current
-  distance) replaces the heap, so the many-ties graphs avoid heap
-  log factors entirely.
-* Distances stay exact Python integers end to end; answers past 2^53
-  print exactly.
+- Parse every integer in one sweep and take the edge/query columns as
+  strided slices, avoiding per-token Python work.
+- Group queries by their source node; repeated (s, t) pairs collapse,
+  so each distinct source is searched exactly once.
+- Run Dijkstra from a source but stop as soon as every target asked
+  from that source has been settled.
+- Self-loops are skipped while building adjacency: with non-negative
+  weights they can never improve a distance.
+- When all weights are 0, 1 or 2, use a circular-bucket Dial search
+  instead of a heap: pending distances always lie within one
+  max-weight window, so bucket = distance mod (max_w + 1) is safe.
+- Distances are exact Python ints throughout, so answers beyond
+  2^53 still print correctly.
 """
 
 import os
 from heapq import heappop, heappush
 
-_INF = 1 << 62
+INF = 1 << 62
 
 
 def solve(data):
-    nums = list(map(int, data.split()))
-    if not nums:
+    numbers = list(map(int, data.split()))
+    if not numbers:
         return b""
-    n, m, _q = nums[0], nums[1], nums[2]
-    edge_end = 3 + 3 * m
-    sources = nums[edge_end::2]
-    targets = nums[edge_end + 1 :: 2]
+    node_count, edge_count = numbers[0], numbers[1]
+    edges_end = 3 + 3 * edge_count
+    query_sources = numbers[edges_end::2]
+    query_targets = numbers[edges_end + 1 :: 2]
 
-    if m == 0:
-        return (
-            "\n".join("0" if s == t else "-1" for s, t in zip(sources, targets))
-            + "\n"
-        ).encode()
+    if edge_count == 0:
+        lines = [
+            "0" if s == t else "-1"
+            for s, t in zip(query_sources, query_targets)
+        ]
+        return ("\n".join(lines) + "\n").encode()
 
-    us = nums[3:edge_end:3]
-    vs = nums[4:edge_end:3]
-    ws = nums[5:edge_end:3]
-    max_w = max(ws)
+    tails = numbers[3:edges_end:3]
+    heads = numbers[4:edges_end:3]
+    weights = numbers[5:edges_end:3]
+    max_weight = max(weights)
 
-    adj = [[] for _ in range(n)]
-    for u, v, w in zip(us, vs, ws):
-        if u != v:
-            adj[u].append((v, w))
+    adjacency = [[] for _ in range(node_count)]
+    for tail, head, weight in zip(tails, heads, weights):
+        if tail != head:
+            adjacency[tail].append((head, weight))
 
-    # Group distinct targets by source.
-    by_source = {}
-    for s, t in zip(sources, targets):
-        group = by_source.get(s)
-        if group is None:
-            by_source[s] = {t}
+    targets_by_source = {}
+    for source, target in zip(query_sources, query_targets):
+        bucket = targets_by_source.get(source)
+        if bucket is None:
+            targets_by_source[source] = {target}
         else:
-            group.add(t)
+            bucket.add(target)
 
-    # Fresh distance lists win when there are few sources; touched-node
-    # reset wins when hundreds of sources share one large graph.
-    reuse = len(by_source) * n > 200_000
-    dist = [_INF] * n
-    is_target = bytearray(n)
-    settled = bytearray(n)
+    # Many sources on a big graph: reuse one distance array and reset
+    # only touched nodes.  Few sources: a fresh array is cheaper.
+    reuse_arrays = len(targets_by_source) * node_count > 200_000
+    distance = [INF] * node_count
+    wanted = bytearray(node_count)
+    done = bytearray(node_count)
     answers = {}
-    push = heappush
-    pop = heappop
-    inf = _INF
 
-    for s, group in by_source.items():
-        remaining = len(group)
-        for t in group:
-            is_target[t] = 1
-        if reuse:
-            touched = [s]
+    for source, targets in targets_by_source.items():
+        remaining = len(targets)
+        for target in targets:
+            wanted[target] = 1
+        if reuse_arrays:
+            touched = [source]
         else:
-            dist = [inf] * n
+            distance = [INF] * node_count
+            done = bytearray(node_count)
             touched = None
-            settled = bytearray(n)
-        dist[s] = 0
+        distance[source] = 0
 
-        if max_w <= 2:
-            # Circular-bucket Dial search for tiny integer weights.
-            width = max_w + 1
+        if max_weight <= 2:
+            width = max_weight + 1
             buckets = [[] for _ in range(width)]
-            buckets[0].append(s)
+            buckets[0].append(source)
             pending = 1
-            cur = 0
+            current = 0
             while remaining and pending:
-                bucket = buckets[cur % width]
+                bucket = buckets[current % width]
                 if not bucket:
-                    cur += 1
+                    current += 1
                     continue
                 while bucket:
-                    u = bucket.pop()
+                    node = bucket.pop()
                     pending -= 1
-                    if settled[u] or dist[u] != cur:
+                    if done[node] or distance[node] != current:
                         continue
-                    settled[u] = 1
-                    if is_target[u]:
+                    done[node] = 1
+                    if wanted[node]:
                         remaining -= 1
                         if not remaining:
                             break
-                    for v, w in adj[u]:
-                        nd = cur + w
-                        if nd < dist[v]:
-                            if touched is not None and dist[v] == inf:
-                                touched.append(v)
-                            dist[v] = nd
-                            buckets[nd % width].append(v)
+                    for neighbour, weight in adjacency[node]:
+                        candidate = current + weight
+                        if candidate < distance[neighbour]:
+                            if touched is not None and distance[neighbour] == INF:
+                                touched.append(neighbour)
+                            distance[neighbour] = candidate
+                            buckets[candidate % width].append(neighbour)
                             pending += 1
-                cur += 1
+                current += 1
         else:
-            heap = [(0, s)]
+            heap = [(0, source)]
             while heap and remaining:
-                d, u = pop(heap)
-                if d != dist[u]:
+                dist_here, node = heappop(heap)
+                if dist_here != distance[node]:
                     continue
-                if is_target[u]:
+                if wanted[node]:
                     remaining -= 1
                     if not remaining:
                         break
-                for v, w in adj[u]:
-                    nd = d + w
-                    if nd < dist[v]:
-                        if touched is not None and dist[v] == inf:
-                            touched.append(v)
-                        dist[v] = nd
-                        push(heap, (nd, v))
+                for neighbour, weight in adjacency[node]:
+                    candidate = dist_here + weight
+                    if candidate < distance[neighbour]:
+                        if touched is not None and distance[neighbour] == INF:
+                            touched.append(neighbour)
+                        distance[neighbour] = candidate
+                        heappush(heap, (candidate, neighbour))
 
-        answers[s] = {
-            t: (dist[t] if dist[t] != inf else -1) for t in group
+        answers[source] = {
+            target: (distance[target] if distance[target] != INF else -1)
+            for target in targets
         }
         if touched is not None:
-            for x in touched:
-                dist[x] = inf
-                settled[x] = 0
-        for t in group:
-            is_target[t] = 0
+            for node in touched:
+                distance[node] = INF
+                done[node] = 0
+        for target in targets:
+            wanted[target] = 0
 
-    return (
-        "\n".join(str(answers[s][t]) for s, t in zip(sources, targets)) + "\n"
-    ).encode()
+    lines = [
+        str(answers[s][t]) for s, t in zip(query_sources, query_targets)
+    ]
+    return ("\n".join(lines) + "\n").encode()
 
 
 def main():
