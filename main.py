@@ -1,4 +1,4 @@
-"""Shortest Path Blitz: fastest exact solver (Python 3.13, stdlib only).
+"""Shortest Path Blitz: fastest exact solver (Python 3.13, stdlib only)!
 
 Reads one case from /input/<id>.in ("N M Q", then M directed edges
 "u v w" with 0 <= w <= 10^12, then Q queries "s t") and writes one
